@@ -1,6 +1,8 @@
 import { env, SELF } from "cloudflare:test";
+import { unzipSync } from "fflate";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { verifyBasicAuth } from "../src/auth.ts";
+import { buildArticleEpub, generateFallbackCoverSvg } from "../src/epub.ts";
 import { buildContentDisposition, extractArticleHtml } from "../src/extractor.ts";
 import { buildAcquisitionFeed, escapeXml } from "../src/opds.ts";
 
@@ -63,6 +65,8 @@ describe("OPDS XML feed generation", () => {
 		});
 
 		expect(xml).toContain('rel="http://opds-spec.org/acquisition"');
+		expect(xml).toContain('href="https://opds.icaromh.com/article/4242.epub"');
+		expect(xml).toContain('type="application/epub+zip"');
 		expect(xml).toContain('href="https://opds.icaromh.com/article/4242.html"');
 		expect(xml).toContain('type="text/html"');
 		expect(xml).toContain("Migrating &amp; Scaling Crochê Patterns");
@@ -119,7 +123,7 @@ describe("Readability HTML extraction & KV cache", () => {
 	});
 
 	it("stores and reads cached articles from KV binding", async () => {
-		await env.ARTICLE_CACHE.put("article:v1:777:img=1", "<!DOCTYPE html><html><body>Cached!</body></html>", {
+		await env.ARTICLE_CACHE.put("article:v1:html:777:img=1", "<!DOCTYPE html><html><body>Cached!</body></html>", {
 			metadata: { titleEncoded: encodeURIComponent("Cached Crochê Guide") },
 		});
 
@@ -140,5 +144,92 @@ describe("Readability HTML extraction & KV cache", () => {
 		const header = buildContentDisposition("Padrão de Crochê: Guia #1", 123);
 		expect(header).toContain('filename="Padrao de Croche Guia 1.html"');
 		expect(header).toContain("filename*=UTF-8''");
+	});
+});
+
+describe("EPUB generation & cover embedding", () => {
+	it("generates an EPUB with an SVG fallback cover when no cover URL is present", async () => {
+		const extracted = {
+			html: "<html></html>",
+			bodyHtml: "<p>Hello <b>EPUB</b><br>World</p>",
+			title: "Offline Reading on E-Ink",
+			byline: "Jane Doe",
+			domain: "example.com",
+			savedDate: "2026-12-15T00:00:00Z",
+			sourceUrl: "https://example.com/post",
+			lang: "en",
+			tags: ["koreader", "eink"],
+			cacheable: true,
+		};
+
+		const epubBytes = await buildArticleEpub(
+			{
+				_id: 555,
+				title: "Offline Reading on E-Ink",
+				link: "https://example.com/post",
+			},
+			extracted,
+		);
+
+		const files = unzipSync(epubBytes);
+		expect(new TextDecoder().decode(files["mimetype"])).toBe("application/epub+zip");
+		const opf = new TextDecoder().decode(files["OEBPS/content.opf"]);
+		expect(opf).toContain('<meta name="cover" content="cover-image" />');
+		expect(opf).toContain('href="cover.svg"');
+		const svg = new TextDecoder().decode(files["OEBPS/cover.svg"]);
+		expect(svg).toContain("EXAMPLE.COM");
+		expect(svg).toContain("Offline Reading on");
+		expect(svg).toContain("E-Ink");
+		const articleXhtml = new TextDecoder().decode(files["OEBPS/article.xhtml"]);
+		expect(articleXhtml).toContain("<br />");
+	});
+
+	it("embeds fetched JPEG cover image when Raindrop provides item.cover", async () => {
+		const fakeJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+		const mockFetch: typeof fetch = async () =>
+			new Response(fakeJpeg, {
+				status: 200,
+				headers: { "Content-Type": "image/jpeg" },
+			});
+
+		const epubBytes = await buildArticleEpub(
+			{
+				_id: 556,
+				title: "Article With Hero Cover",
+				link: "https://example.com/post",
+				cover: "https://cdn.example.com/hero.jpg",
+			},
+			{
+				html: "<html></html>",
+				bodyHtml: "<p>Body text</p>",
+				title: "Article With Hero Cover",
+				sourceUrl: "https://example.com/post",
+				cacheable: true,
+			},
+			mockFetch,
+		);
+
+		const files = unzipSync(epubBytes);
+		expect(files["OEBPS/cover.jpg"]).toEqual(fakeJpeg);
+		const opf = new TextDecoder().decode(files["OEBPS/content.opf"]);
+		expect(opf).toContain('href="cover.jpg" media-type="image/jpeg"');
+	});
+
+	it("serves cached EPUB from KV with application/epub+zip", async () => {
+		const fakeEpub = generateFallbackCoverSvg({ title: "Dummy" });
+		await env.ARTICLE_CACHE.put("article:v1:epub:888:img=1", fakeEpub.slice().buffer, {
+			metadata: { titleEncoded: encodeURIComponent("EPUB Cover Test") },
+		});
+
+		const res = await SELF.fetch("https://opds.icaromh.com/article/888.epub", {
+			headers: {
+				Authorization: basicAuthHeader(env.OPDS_AUTH_USER, env.OPDS_AUTH_PASS),
+			},
+		});
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("X-Cache")).toBe("HIT");
+		expect(res.headers.get("Content-Type")).toBe("application/epub+zip");
+		expect(res.headers.get("Content-Disposition")).toContain("EPUB Cover Test.epub");
 	});
 });

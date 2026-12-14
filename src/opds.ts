@@ -147,6 +147,11 @@ export function buildAcquisitionFeed(opts: AcquisitionFeedOptions): string {
 			const itemUpdated = toIsoDate(item.lastUpdate ?? item.created);
 			const summary = buildItemSummary(item);
 			const articleHref = `${opts.origin}/article/${item._id}.html`;
+			const epubHref = `${opts.origin}/article/${item._id}.epub`;
+			const coverXml =
+				item.cover && (item.cover.startsWith("https://") || item.cover.startsWith("http://"))
+					? `\n    <link rel="http://opds-spec.org/image" href="${escapeXml(item.cover)}" />\n    <link rel="http://opds-spec.org/image/thumbnail" href="${escapeXml(item.cover)}" />`
+					: "";
 			const categoriesXml = (item.tags ?? [])
 				.map((tag) => `\n    <category term="${escapeXml(tag)}" label="${escapeXml(tag)}" />`)
 				.join("");
@@ -158,7 +163,8 @@ export function buildAcquisitionFeed(opts: AcquisitionFeedOptions): string {
     <author>
       <name>${escapeXml(author)}</name>
     </author>${categoriesXml}
-    <summary type="text">${escapeXml(summary)}</summary>
+    <summary type="text">${escapeXml(summary)}</summary>${coverXml}
+    <link rel="http://opds-spec.org/acquisition" href="${escapeXml(epubHref)}" type="application/epub+zip" title="EPUB (with cover)" />
     <link rel="http://opds-spec.org/acquisition" href="${escapeXml(articleHref)}" type="text/html" title="HTML Article" />
     <link rel="alternate" href="${escapeXml(item.link)}" type="text/html" />
   </entry>`;

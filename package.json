@@ -29,6 +29,7 @@
 	},
 	"dependencies": {
 		"@mozilla/readability": "^0.6.0",
+		"fflate": "^0.8.4",
 		"linkedom": "^0.18.15"
 	}
 }

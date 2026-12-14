@@ -16,8 +16,15 @@ const BROWSER_HEADERS: Record<string, string> = {
 
 export interface ExtractedArticleResult {
 	html: string;
-	cacheable: boolean;
+	bodyHtml: string;
 	title: string;
+	byline?: string | null;
+	domain?: string;
+	savedDate?: string;
+	sourceUrl: string;
+	lang?: string | null;
+	tags?: string[];
+	cacheable: boolean;
 }
 
 export interface ExtractOptions {
@@ -34,7 +41,7 @@ export function escapeHtml(str: string): string {
 		.replace(/'/g, "&#39;");
 }
 
-async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
+export async function readBoundedBytes(response: Response, maxBytes: number): Promise<Uint8Array> {
 	if (!response.body) {
 		return new Uint8Array(0);
 	}
@@ -318,6 +325,7 @@ export async function extractArticleHtml(
 		});
 
 		if (!response.ok) {
+			const bodyHtml = buildFallbackBody(item, `Origin returned HTTP ${response.status}`);
 			const html = wrapCleanHtmlDocument({
 				title: fallbackTitle,
 				byline: item.domain,
@@ -325,12 +333,18 @@ export async function extractArticleHtml(
 				savedDate: item.created,
 				sourceUrl: item.link,
 				tags: item.tags,
-				bodyHtml: buildFallbackBody(item, `Origin returned HTTP ${response.status}`),
+				bodyHtml,
 			});
 			return {
 				html,
-				cacheable: response.status >= 400 && response.status < 500 && response.status !== 429,
+				bodyHtml,
 				title: fallbackTitle,
+				byline: item.domain,
+				domain: item.domain,
+				savedDate: item.created,
+				sourceUrl: item.link,
+				tags: item.tags,
+				cacheable: response.status >= 400 && response.status < 500 && response.status !== 429,
 			};
 		}
 
@@ -341,6 +355,7 @@ export async function extractArticleHtml(
 			!contentType.includes("application/xhtml+xml") &&
 			!contentType.includes("text/plain")
 		) {
+			const bodyHtml = buildFallbackBody(item, `Non-HTML content type: ${contentType.split(";")[0]}`);
 			const html = wrapCleanHtmlDocument({
 				title: fallbackTitle,
 				byline: item.domain,
@@ -348,9 +363,19 @@ export async function extractArticleHtml(
 				savedDate: item.created,
 				sourceUrl: item.link,
 				tags: item.tags,
-				bodyHtml: buildFallbackBody(item, `Non-HTML content type: ${contentType.split(";")[0]}`),
+				bodyHtml,
 			});
-			return { html, cacheable: true, title: fallbackTitle };
+			return {
+				html,
+				bodyHtml,
+				title: fallbackTitle,
+				byline: item.domain,
+				domain: item.domain,
+				savedDate: item.created,
+				sourceUrl: item.link,
+				tags: item.tags,
+				cacheable: true,
+			};
 		}
 
 		const bytes = await readBoundedBytes(response, MAX_HTML_BYTES);
@@ -363,6 +388,7 @@ export async function extractArticleHtml(
 
 		const parsed = new Readability(document).parse();
 		if (!parsed || !parsed.content || (parsed.textContent?.trim().length ?? 0) < 40) {
+			const bodyHtml = buildFallbackBody(item, "Page requires client-side JavaScript or has minimal text");
 			const html = wrapCleanHtmlDocument({
 				title: fallbackTitle,
 				byline: item.domain,
@@ -371,30 +397,55 @@ export async function extractArticleHtml(
 				sourceUrl: finalUrl,
 				lang: docLang,
 				tags: item.tags,
-				bodyHtml: buildFallbackBody(item, "Page requires client-side JavaScript or has minimal text"),
+				bodyHtml,
 			});
-			return { html, cacheable: false, title: fallbackTitle };
+			return {
+				html,
+				bodyHtml,
+				title: fallbackTitle,
+				byline: item.domain,
+				domain: item.domain,
+				savedDate: item.created,
+				sourceUrl: finalUrl,
+				lang: docLang,
+				tags: item.tags,
+				cacheable: false,
+			};
 		}
 
 		const finalTitle = parsed.title?.trim() || fallbackTitle;
 		const cleanBodyHtml = options.inlineImages
 			? await inlineArticleImages(parsed.content, fetchImpl)
 			: parsed.content;
+		const byline = parsed.byline || parsed.siteName || item.domain;
+		const lang = parsed.lang || docLang;
 
 		const html = wrapCleanHtmlDocument({
 			title: finalTitle,
-			byline: parsed.byline || parsed.siteName || item.domain,
+			byline,
 			domain: item.domain,
 			savedDate: item.created,
 			sourceUrl: finalUrl,
-			lang: parsed.lang || docLang,
+			lang,
 			tags: item.tags,
 			bodyHtml: cleanBodyHtml,
 		});
 
-		return { html, cacheable: true, title: finalTitle };
+		return {
+			html,
+			bodyHtml: cleanBodyHtml,
+			title: finalTitle,
+			byline,
+			domain: item.domain,
+			savedDate: item.created,
+			sourceUrl: finalUrl,
+			lang,
+			tags: item.tags,
+			cacheable: true,
+		};
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : "Network error";
+		const bodyHtml = buildFallbackBody(item, reason);
 		const html = wrapCleanHtmlDocument({
 			title: fallbackTitle,
 			byline: item.domain,
@@ -402,13 +453,23 @@ export async function extractArticleHtml(
 			savedDate: item.created,
 			sourceUrl: item.link,
 			tags: item.tags,
-			bodyHtml: buildFallbackBody(item, reason),
+			bodyHtml,
 		});
-		return { html, cacheable: false, title: fallbackTitle };
+		return {
+			html,
+			bodyHtml,
+			title: fallbackTitle,
+			byline: item.domain,
+			domain: item.domain,
+			savedDate: item.created,
+			sourceUrl: item.link,
+			tags: item.tags,
+			cacheable: false,
+		};
 	}
 }
 
-export function buildContentDisposition(title: string, id: number): string {
+export function buildContentDisposition(title: string, id: number, ext: "html" | "epub" = "html"): string {
 	const cleaned = title
 		.normalize("NFKD")
 		.replace(/[\u0300-\u036f]/g, "")
@@ -416,8 +477,8 @@ export function buildContentDisposition(title: string, id: number): string {
 		.replace(/\s+/g, " ")
 		.trim()
 		.slice(0, 90);
-	const asciiName = `${cleaned || `article-${id}`}.html`;
-	const utf8Title = `${title.replace(/[/\\:*?"<>|\r\n]+/g, " ").trim().slice(0, 100) || `article-${id}`}.html`;
+	const asciiName = `${cleaned || `article-${id}`}.${ext}`;
+	const utf8Title = `${title.replace(/[/\\:*?"<>|\r\n]+/g, " ").trim().slice(0, 100) || `article-${id}`}.${ext}`;
 	const encodedUtf8 = encodeURIComponent(utf8Title).replace(/'/g, "%27");
 	return `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedUtf8}`;
 }

@@ -1,4 +1,5 @@
 import { verifyBasicAuth } from "./auth.ts";
+import { buildArticleEpub } from "./epub.ts";
 import { buildContentDisposition, extractArticleHtml } from "./extractor.ts";
 import {
 	buildAcquisitionFeed,
@@ -167,6 +168,7 @@ async function handleAcquisitionListing(params: {
 
 async function handleArticleDownload(
 	id: number,
+	format: "html" | "epub",
 	url: URL,
 	env: Env,
 	ctx: ExecutionContext,
@@ -177,10 +179,14 @@ async function handleArticleDownload(
 	const inlineImages =
 		inlineParam !== null ? inlineParam !== "0" && inlineParam !== "false" : env.INLINE_IMAGES === "true";
 
-	const cacheKey = `${CACHE_KEY_PREFIX}${id}:img=${inlineImages ? "1" : "0"}`;
+	const cacheKey = `${CACHE_KEY_PREFIX}${format}:${id}:img=${inlineImages ? "1" : "0"}`;
+	const contentType = format === "epub" ? "application/epub+zip" : "text/html; charset=utf-8";
 
 	if (!forceRefresh) {
-		const cached = await env.ARTICLE_CACHE.getWithMetadata<CachedArticleMetadata>(cacheKey, "text");
+		const cached =
+			format === "epub"
+				? await env.ARTICLE_CACHE.getWithMetadata<CachedArticleMetadata>(cacheKey, "arrayBuffer")
+				: await env.ARTICLE_CACHE.getWithMetadata<CachedArticleMetadata>(cacheKey, "text");
 		if (cached.value) {
 			const cachedTitle = cached.metadata?.titleEncoded
 				? decodeURIComponent(cached.metadata.titleEncoded)
@@ -188,8 +194,8 @@ async function handleArticleDownload(
 			return new Response(cached.value, {
 				status: 200,
 				headers: {
-					"Content-Type": "text/html; charset=utf-8",
-					"Content-Disposition": buildContentDisposition(cachedTitle, id),
+					"Content-Type": contentType,
+					"Content-Disposition": buildContentDisposition(cachedTitle, id, format),
 					"X-Cache": "HIT",
 				},
 			});
@@ -198,13 +204,15 @@ async function handleArticleDownload(
 
 	const item = await client.getRaindrop(id);
 	const extracted = await extractArticleHtml(item, { inlineImages });
+	const payload: string | ArrayBuffer =
+		format === "epub" ? (await buildArticleEpub(item, extracted)).slice().buffer : extracted.html;
 
 	const ttlSeconds = Number.parseInt(env.CACHE_TTL_SECONDS || "2592000", 10);
 	const validTtl = Number.isFinite(ttlSeconds) && ttlSeconds >= 60 ? ttlSeconds : 2_592_000;
 
 	if (extracted.cacheable) {
 		ctx.waitUntil(
-			env.ARTICLE_CACHE.put(cacheKey, extracted.html, {
+			env.ARTICLE_CACHE.put(cacheKey, payload, {
 				expirationTtl: validTtl,
 				metadata: { titleEncoded: encodeURIComponent(extracted.title) } satisfies CachedArticleMetadata,
 			}),
@@ -226,11 +234,11 @@ async function handleArticleDownload(
 		);
 	}
 
-	return new Response(extracted.html, {
+	return new Response(payload, {
 		status: 200,
 		headers: {
-			"Content-Type": "text/html; charset=utf-8",
-			"Content-Disposition": buildContentDisposition(extracted.title, id),
+			"Content-Type": contentType,
+			"Content-Disposition": buildContentDisposition(extracted.title, id, format),
 			"X-Cache": "MISS",
 		},
 	});
@@ -332,10 +340,11 @@ export default {
 				});
 			}
 
-			const articleMatch = pathname.match(/^\/article\/(\d+)\.html$/);
+			const articleMatch = pathname.match(/^\/article\/(\d+)\.(html|epub)$/);
 			if (articleMatch) {
 				const articleId = Number.parseInt(articleMatch[1], 10);
-				return await handleArticleDownload(articleId, url, env, ctx, client);
+				const format = articleMatch[2] as "html" | "epub";
+				return await handleArticleDownload(articleId, format, url, env, ctx, client);
 			}
 
 			return Response.json({ error: "Not found" }, { status: 404 });

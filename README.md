@@ -9,8 +9,8 @@ A lightweight, self-hosted **OPDS 1.2 Catalog & Offline HTML Reader** running on
 Raindrop.io's free tier does not include Permanent Copies (cached article text) or outgoing webhooks. Instead of polling Raindrop from a cron server and pushing EPUBs over email/Calibre, this Worker **flips the flow to pull-on-demand** using KOReader's built-in OPDS client:
 
 1. **Zero-infra, free-tier friendly**: Runs on a single Cloudflare Worker + Workers KV.
-2. **HTML over EPUB**: KOReader's `CreDocument` engine (`crengine`) renders standalone `.html` files natively with full reflow, custom fonts, hyphenation, dictionary lookup, and highlights — with zero ZIP/OPF manifest overhead.
-3. **Edge-extracted & cached**: Articles are fetched, stripped of navbars/ads/scripts with `linkedom` + `@mozilla/readability`, optionally embedded with offline Base64 images, and cached in Cloudflare KV for 30 days.
+2. **EPUB with Covers + HTML**: Serves valid **EPUB 3** files (`/article/:id.epub`, built with `fflate`) as the primary acquisition format so KOReader's **Cover Browser** displays article covers, while keeping standalone `.html` (`/article/:id.html`) available as a second option.
+3. **Edge-extracted & cached**: Articles are fetched, stripped of navbars/ads/scripts with `linkedom` + `@mozilla/readability`, paired with their OpenGraph/Raindrop hero cover image (or an auto-generated e-ink SVG title card cover), optionally embedded with offline Base64 images, and cached in Cloudflare KV for 30 days.
 
 ---
 
@@ -196,4 +196,5 @@ curl -u "$OPDS_AUTH_USER:$OPDS_AUTH_PASS" http://localhost:8787/article/<raindro
 | `GET /opds/tags` | OPDS Navigation | All tags sorted by count |
 | `GET /opds/tag/:tag` | OPDS Acquisition | Bookmarks matching `#tag` |
 | `GET /opds/search?q=...` | OPDS Acquisition | Full-text Raindrop search |
+| `GET /article/:id.epub` | `application/epub+zip` | Extracted EPUB with embedded hero/SVG cover (`?refresh=1`, `?images=0`) |
 | `GET /article/:id.html` | `text/html` | Extracted offline HTML5 (`?refresh=1` bypasses KV, `?images=0` skips Base64 images) |
