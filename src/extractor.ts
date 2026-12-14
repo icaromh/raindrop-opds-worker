@@ -19,6 +19,7 @@ export interface ExtractedArticleResult {
 	bodyHtml: string;
 	title: string;
 	byline?: string | null;
+	excerpt?: string | null;
 	domain?: string;
 	savedDate?: string;
 	sourceUrl: string;
@@ -436,6 +437,7 @@ export async function extractArticleHtml(
 			bodyHtml: cleanBodyHtml,
 			title: finalTitle,
 			byline,
+			excerpt: item.excerpt?.trim() || parsed.excerpt?.trim() || null,
 			domain: item.domain,
 			savedDate: item.created,
 			sourceUrl: finalUrl,

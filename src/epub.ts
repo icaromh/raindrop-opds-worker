@@ -285,6 +285,15 @@ export async function buildArticleEpub(
 		.map((t) => `    <dc:subject>${escapeXml(t)}</dc:subject>`)
 		.join("\n");
 
+	const descParts: string[] = [];
+	if (item.note?.trim()) descParts.push(`Note: ${item.note.trim()}`);
+	const summaryText = item.excerpt?.trim() || extracted.excerpt?.trim();
+	if (summaryText) descParts.push(summaryText);
+	const description = descParts.join("\n\n");
+	const descriptionXml = description
+		? `    <dc:description>${escapeXml(description)}</dc:description>\n`
+		: "";
+
 	const contentOpf = `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -294,7 +303,7 @@ export async function buildArticleEpub(
     <dc:language>${escapeXml(lang)}</dc:language>
     <dc:date>${escapeXml(dateIso)}</dc:date>
     <dc:source>${escapeXml(extracted.sourceUrl)}</dc:source>
-${subjectsXml}
+${descriptionXml}${subjectsXml}
     <meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d{3}Z$/, "Z")}</meta>
     <meta name="cover" content="cover-image" />
   </metadata>

@@ -167,6 +167,8 @@ describe("EPUB generation & cover embedding", () => {
 				_id: 555,
 				title: "Offline Reading on E-Ink",
 				link: "https://example.com/post",
+				excerpt: "A practical guide to offline reading.",
+				note: "Read on weekend",
 			},
 			extracted,
 		);
@@ -176,6 +178,7 @@ describe("EPUB generation & cover embedding", () => {
 		const opf = new TextDecoder().decode(files["OEBPS/content.opf"]);
 		expect(opf).toContain('<meta name="cover" content="cover-image" />');
 		expect(opf).toContain('href="cover.svg"');
+		expect(opf).toContain("<dc:description>Note: Read on weekend\n\nA practical guide to offline reading.</dc:description>");
 		const svg = new TextDecoder().decode(files["OEBPS/cover.svg"]);
 		expect(svg).toContain("EXAMPLE.COM");
 		expect(svg).toContain("Offline Reading on");
