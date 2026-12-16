@@ -177,7 +177,9 @@ async function handleArticleDownload(
 	const forceRefresh = url.searchParams.get("refresh") === "1";
 	const inlineParam = url.searchParams.get("images");
 	const inlineImages =
-		inlineParam !== null ? inlineParam !== "0" && inlineParam !== "false" : env.INLINE_IMAGES === "true";
+		inlineParam !== null
+			? inlineParam !== "0" && inlineParam !== "false"
+			: env.INLINE_IMAGES === "true";
 
 	const cacheKey = `${CACHE_KEY_PREFIX}${format}:${id}:img=${inlineImages ? "1" : "0"}`;
 	const contentType = format === "epub" ? "application/epub+zip" : "text/html; charset=utf-8";
@@ -203,7 +205,10 @@ async function handleArticleDownload(
 	}
 
 	const item = await client.getRaindrop(id);
-	const extracted = await extractArticleHtml(item, { inlineImages });
+	const extracted = await extractArticleHtml(item, {
+		inlineImages,
+		imageMode: format === "epub" ? "assets" : "data-uri",
+	});
 	const payload: string | ArrayBuffer =
 		format === "epub" ? (await buildArticleEpub(item, extracted)).slice().buffer : extracted.html;
 
@@ -214,7 +219,18 @@ async function handleArticleDownload(
 		ctx.waitUntil(
 			env.ARTICLE_CACHE.put(cacheKey, payload, {
 				expirationTtl: validTtl,
-				metadata: { titleEncoded: encodeURIComponent(extracted.title) } satisfies CachedArticleMetadata,
+				metadata: {
+					titleEncoded: encodeURIComponent(extracted.title),
+				} satisfies CachedArticleMetadata,
+			}),
+		);
+	} else if ((extracted.transientImageFailures ?? 0) > 0) {
+		console.warn(
+			JSON.stringify({
+				message: "skipping KV cache due to transient image fetch failures",
+				bookmarkId: id,
+				format,
+				transientImageFailures: extracted.transientImageFailures,
 			}),
 		);
 	}
