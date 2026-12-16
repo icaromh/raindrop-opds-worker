@@ -10,7 +10,7 @@ Raindrop.io's free tier does not include Permanent Copies (cached article text) 
 
 1. **Zero-infra, free-tier friendly**: Runs on a single Cloudflare Worker + Workers KV.
 2. **EPUB 3 with Covers & Metadata + HTML**: Serves valid **EPUB 3** files (`/article/:id.epub`, built in-memory with `fflate`) as the primary acquisition format — complete with embedded covers (for KOReader's **Cover Browser**) and `dc:description` metadata (article summary + Raindrop personal notes) — while keeping standalone `.html` (`/article/:id.html`) available as a second option.
-3. **Edge-extracted & cached**: Articles are fetched, stripped of navbars/ads/scripts with `linkedom` + `@mozilla/readability`, paired with their Raindrop cover image (or an auto-generated e-ink SVG title card cover), optionally embedded with offline Base64 images, and cached in Cloudflare KV (30 days by default).
+3. **Edge-extracted & cached**: Articles are fetched, stripped of navbars/ads/scripts with `linkedom` + `@mozilla/readability`, paired with their Raindrop cover image (or an auto-generated e-ink SVG title card cover), embedded with offline images (as EPUB manifest resources under `OEBPS/images/` for `.epub`, or Base64 `data:` URIs for `.html`), and cached in Cloudflare KV (30 days by default).
 
 ---
 
@@ -45,9 +45,9 @@ sequenceDiagram
         RD-->>CW: Target URL, cover, tags, excerpt, notes
         CW->>WEB: Fetch target URL (15s timeout, 8 MB stream cap)
         WEB-->>CW: Raw HTML bytes
-        CW->>CW: Charset sniff → linkedom → URL rewrite → Readability → Base64 images
+        CW->>CW: Charset sniff → linkedom → URL/picture/noscript rewrite → Readability → Offline images
         opt .epub requested
-            CW->>CW: Fetch Raindrop cover (or SVG fallback) → XHTML5 + OPF (dc:description) → fflate ZIP
+            CW->>CW: Fetch Raindrop cover (or SVG fallback) → OEBPS/images/* + XHTML5 + OPF (dc:description) → fflate ZIP
         end
         CW->>KV: ctx.waitUntil(put(..., ttl=CACHE_TTL_SECONDS))
         opt AUTO_TAG_ON_DOWNLOAD configured
@@ -94,24 +94,28 @@ Running Mozilla's Readability inside Cloudflare's V8 isolate runtime (`workerd`)
    Inspects both the HTTP `Content-Type` header and the first 1,024 bytes for `<meta charset="...">` before decoding with `TextDecoder` (fixing non-UTF-8 legacy blogs such as ISO-8859-1 / Windows-1252).
 3. **DOM Parsing & Pre-Readability Normalization**:
    Parses HTML using `linkedom` (`parseHTML`). Before running Readability:
-   - Promotes lazy-loaded image attributes (`data-src`, `data-original`, `data-lazy-src`) to `src` and strips `srcset` / `loading`.
+   - Unwraps `<noscript>` image fallbacks (deduplicating against adjacent lazy placeholders and ignoring 1×1 tracking pixels) and unwraps `<picture>` elements (dropping external `<source>` tags after promoting a non-AVIF fallback if needed).
+   - Promotes lazy-loaded image attributes (`data-src`, `data-original`, `data-lazy-src`, `data-lazy`, `data-orig-file`, `data-large-file`, `data-srcset`, and `srcset` fallbacks) over empty or any `data:` placeholder `src` (`svg`, `gif`, `png`, `webp`), then strips `srcset` / `sizes` / `loading`.
    - Resolves relative `<img src>` and `<a href>` URLs against the final redirected `response.url`.
    - Strips `<script>`, `<style>`, `<noscript>`, `<iframe>`, `<form>`, `<button>`, and `<dialog>` nodes.
 4. **Content Extraction**:
    Runs `new Readability(document).parse()` and captures the article's title, byline, excerpt, language, and cleaned body HTML.
-5. **Optional Offline Image Inlining (`INLINE_IMAGES=true`)**:
-   Concurrently fetches up to **8 images** per article (max **400 KB** per image, **2.5 MB** total budget, 4s timeout each) and embeds them as `data:image/...;base64,...` URIs so illustrations render offline on an e-reader with Wi-Fi off. Pass `?images=0` (or `?images=false`) on any `/article/:id.epub` or `/article/:id.html` URL to skip inlining on demand.
+5. **Optional Offline Image Embedding (`INLINE_IMAGES=true`)**:
+   Deduplicates image URLs in document order and fetches up to **25 unique images** per article (max **1.5 MB** per image, **6 MB** total raw byte budget, **8s** timeout each, bounded concurrency) with `Referer` set to the article URL and a non-AVIF `Accept` header (`image/jpeg,image/png,image/webp,image/gif,image/svg+xml`) plus magic-byte sniffing fallback for generic `Content-Type` headers.
+   - For **`.epub`**, images are packaged as real EPUB 3 manifest resources (`OEBPS/images/img-N.<ext>`, stored uncompressed in the ZIP for raster formats) referenced via relative paths in `OEBPS/article.xhtml`.
+   - For **`.html`**, images are inlined as `data:image/...;base64,...` URIs.
+   - Skipped/failed images are logged via structured `console.warn`. Transient image failures (`429`, `5xx`, timeouts, network errors) set `cacheable: false` so degraded articles are not cached in KV for 30 days. Pass `?images=0` (or `?images=false`) on any `/article/:id.epub` or `/article/:id.html` URL to skip embedding on demand.
 6. **E-Ink Semantic HTML5 Wrapper**:
    Wraps the extracted body in minimal HTML5 with `<meta charset="utf-8">`, an article header (title, author/byline, domain, saved date, tags, source link), and neutral CSS (no hardcoded font families, text colors, or background colors) so KOReader's font, margin, line-height, and dark-mode settings work natively.
 7. **Graceful Fallback**:
-   If a site blocks scraping (`403`/`5xx`), serves a non-HTML file (e.g., PDF), or relies entirely on client-side JS (< 40 characters of extracted text), the Worker generates a readable fallback body containing the Raindrop title, personal note, excerpt, and reason (usable in both `.epub` and `.html`). Non-transient `4xx` (excluding `429`) and non-HTML fallbacks are cached, while transient `5xx`, `429`, network errors, and empty JS-only responses are not cached.
+   If a site blocks scraping (`403`/`5xx`), serves a non-HTML file (e.g., PDF), or relies entirely on client-side JS (< 40 characters of extracted text), the Worker generates a readable fallback body containing the Raindrop title, personal note, excerpt, and reason (usable in both `.epub` and `.html`). Non-transient `4xx` (excluding `429`) and non-HTML fallbacks are cached, while transient `5xx`, `429`, network errors, empty JS-only responses, and articles with transient image fetch failures are not cached.
 
 ### 3. EPUB 3 Packaging, Cover Art & Metadata (`src/epub.ts`)
 
 When `/article/:id.epub` is requested, the extracted article is packaged into a valid EPUB 3 container in memory using `fflate`:
 
 - **Standards-Compliant Archive Structure**:
-  Packages an uncompressed (`level: 0`) `mimetype` (`application/epub+zip`), `META-INF/container.xml`, `OEBPS/content.opf`, `OEBPS/toc.ncx` (for broad KOReader/e-reader navigation support), `OEBPS/style.css`, `OEBPS/cover.xhtml`, the embedded cover asset, and `OEBPS/article.xhtml`.
+  Packages an uncompressed (`level: 0`) `mimetype` (`application/epub+zip`), `META-INF/container.xml`, `OEBPS/content.opf`, `OEBPS/toc.ncx` (for broad KOReader/e-reader navigation support), `OEBPS/style.css`, `OEBPS/cover.xhtml`, the embedded cover asset, `OEBPS/article.xhtml`, and article body image assets under `OEBPS/images/img-N.<ext>` (stored uncompressed for raster formats, deflate-compressed for SVG) declared in `<manifest>`.
 - **Raindrop Cover Image with E-Ink SVG Fallback**:
   - If the bookmark has an HTTP(S) `cover` URL, the Worker fetches it (5s timeout, **2 MB** cap) and detects the format from magic bytes or `Content-Type` (`JPEG`, `PNG`, `GIF`, `WebP`, or `SVG`).
   - If no cover URL is present or fetching/detection fails, `generateFallbackCoverSvg()` builds a high-contrast 600×800 e-ink SVG title card (`cover.svg`, rendered natively by KOReader's `crengine`) displaying the uppercase domain banner, word-wrapped title, author/byline, saved date, and up to 4 tags.
@@ -119,8 +123,8 @@ When `/article/:id.epub` is requested, the extracted article is packaged into a 
 - **Rich OPF Metadata (`dc:description`, Tags & Provenance)**:
   - Populates `dc:identifier`, `dc:title`, `dc:creator`, `dc:language`, `dc:date`, `dc:source` (final article URL), `dcterms:modified`, and one `<dc:subject>` per Raindrop tag.
   - Populates `<dc:description>` by combining your Raindrop personal `note` (prefixed with `Note: `) and the article summary (Raindrop `excerpt`, falling back to Readability's extracted `excerpt`), so KOReader's book info dialog shows your notes and summary alongside the cover.
-- **Strict XHTML5 Serialization**:
-  `htmlFragmentToXhtml()` re-parses the extracted HTML fragment with `linkedom` and serializes well-formed XHTML5 — self-closing void tags (`<br />`, `<img />`, etc.), XML-escaping text and attribute values, and stripping unsafe elements (`script`, `style`, `noscript`, `iframe`), invalid XML attribute names, and `on*` event handlers.
+- **Strict XHTML5 Serialization & Inline SVG Support**:
+  `htmlFragmentToXhtml()` re-parses the extracted HTML fragment with `linkedom` and serializes well-formed XHTML5 — self-closing void tags (`<br />`, `<img />`, etc.), promoting any remaining Base64 image `data:` URIs into `OEBPS/images/`, preserving case-sensitive inline `<svg>` element and attribute names (such as `viewBox`, `preserveAspectRatio`, `linearGradient`, `clipPath`, plus `xmlns="http://www.w3.org/2000/svg"`), XML-escaping text and attribute values, and stripping unsafe elements (`script`, `style`, `noscript`, `iframe`), invalid XML attribute names, and `on*` event handlers.
 
 ### 4. Cloudflare KV Caching & Background Tasks (`src/index.ts`)
 
@@ -153,15 +157,15 @@ KOReader's OPDS plugin includes a built-in **Sync** feature (`fillPendingSyncs` 
 
 Configured in `cloudflare.config.ts` (and `.dev.vars` locally; see `.dev.vars.example`):
 
-| Name                   | Type                    | Default     | Description                                                                                                                   |
-| ---------------------- | ----------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| `RAINDROP_TOKEN`       | Secret (required)       | —           | Raindrop.io API Bearer token (Personal Test Token)                                                                            |
-| `OPDS_AUTH_USER`       | Secret (required)       | —           | HTTP Basic Auth username for OPDS & article routes                                                                            |
-| `OPDS_AUTH_PASS`       | Secret (required)       | —           | HTTP Basic Auth password for OPDS & article routes                                                                            |
-| `ARTICLE_CACHE`        | KV Namespace (required) | —           | Workers KV binding for caching extracted EPUB/HTML payloads and titles                                                        |
-| `INLINE_IMAGES`        | Text var                | `"true"`    | Set to `"true"` to Base64-inline article images (`"false"` to keep external URLs; overridable per request via `?images=0\|1`) |
-| `CACHE_TTL_SECONDS`    | Text var                | `"2592000"` | KV cache expiration in seconds (30 days default; values `< 60` fall back to `2592000`)                                        |
-| `AUTO_TAG_ON_DOWNLOAD` | Text var                | `""`        | Optional Raindrop tag appended via `PUT /raindrop/:id` on cache-miss downloads (leave empty to disable)                       |
+| Name                   | Type                    | Default     | Description                                                                                                                                                    |
+| ---------------------- | ----------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `RAINDROP_TOKEN`       | Secret (required)       | —           | Raindrop.io API Bearer token (Personal Test Token)                                                                                                             |
+| `OPDS_AUTH_USER`       | Secret (required)       | —           | HTTP Basic Auth username for OPDS & article routes                                                                                                             |
+| `OPDS_AUTH_PASS`       | Secret (required)       | —           | HTTP Basic Auth password for OPDS & article routes                                                                                                             |
+| `ARTICLE_CACHE`        | KV Namespace (required) | —           | Workers KV binding for caching extracted EPUB/HTML payloads and titles                                                                                         |
+| `INLINE_IMAGES`        | Text var                | `"true"`    | Set to `"true"` to embed article images (`OEBPS/images/*` in EPUB, Base64 `data:` URIs in HTML; `"false"` keeps external URLs; overridable via `?images=0\|1`) |
+| `CACHE_TTL_SECONDS`    | Text var                | `"2592000"` | KV cache expiration in seconds (30 days default; values `< 60` fall back to `2592000`)                                                                         |
+| `AUTO_TAG_ON_DOWNLOAD` | Text var                | `""`        | Optional Raindrop tag appended via `PUT /raindrop/:id` on cache-miss downloads (leave empty to disable)                                                        |
 
 ---
 

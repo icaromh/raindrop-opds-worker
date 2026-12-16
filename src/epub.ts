@@ -1,6 +1,13 @@
-import { strToU8, zipSync } from "fflate";
+import { strToU8, zipSync, type Zippable } from "fflate";
 import { parseHTML } from "linkedom";
-import { escapeHtml, readBoundedBytes, type ExtractedArticleResult } from "./extractor.ts";
+import {
+	detectImageFormat,
+	escapeHtml,
+	IMAGE_ACCEPT_HEADER,
+	readBoundedBytes,
+	type EmbeddedImageAsset,
+	type ExtractedArticleResult,
+} from "./extractor.ts";
 import { escapeXml } from "./opds.ts";
 import type { RaindropItem } from "./raindrop.ts";
 
@@ -12,49 +19,116 @@ interface CoverAsset {
 	data: Uint8Array;
 }
 
-function detectImageFormat(
-	bytes: Uint8Array,
-	contentTypeHeader: string | null,
-): { ext: string; mediaType: string } | null {
-	if (bytes.length < 4) return null;
-	// JPEG: FF D8 FF
-	if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-		return { ext: "jpg", mediaType: "image/jpeg" };
-	}
-	// PNG: 89 50 4E 47
-	if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-		return { ext: "png", mediaType: "image/png" };
-	}
-	// GIF: GIF8
-	if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
-		return { ext: "gif", mediaType: "image/gif" };
-	}
-	// WebP: RIFF....WEBP
-	if (
-		bytes.length >= 12 &&
-		bytes[0] === 0x52 &&
-		bytes[1] === 0x49 &&
-		bytes[2] === 0x46 &&
-		bytes[3] === 0x46 &&
-		bytes[8] === 0x57 &&
-		bytes[9] === 0x45 &&
-		bytes[10] === 0x42 &&
-		bytes[11] === 0x50
-	) {
-		return { ext: "webp", mediaType: "image/webp" };
-	}
-	// SVG: <svg or <?xml
-	const head = new TextDecoder("utf-8").decode(bytes.subarray(0, 128)).trimStart();
-	if (head.startsWith("<svg") || (head.startsWith("<?xml") && head.includes("<svg"))) {
-		return { ext: "svg", mediaType: "image/svg+xml" };
-	}
+const SVG_CAMEL_TAGS: Record<string, string> = {
+	altglyph: "altGlyph",
+	altglyphdef: "altGlyphDef",
+	altglyphitem: "altGlyphItem",
+	animatecolor: "animateColor",
+	animatemotion: "animateMotion",
+	animatetransform: "animateTransform",
+	clippath: "clipPath",
+	feblend: "feBlend",
+	fecolormatrix: "feColorMatrix",
+	fecomponenttransfer: "feComponentTransfer",
+	fecomposite: "feComposite",
+	feconvolvematrix: "feConvolveMatrix",
+	fediffuselighting: "feDiffuseLighting",
+	fedisplacementmap: "feDisplacementMap",
+	fedistantlight: "feDistantLight",
+	fedropshadow: "feDropShadow",
+	feflood: "feFlood",
+	fefunca: "feFuncA",
+	fefuncb: "feFuncB",
+	fefuncg: "feFuncG",
+	fefuncr: "feFuncR",
+	fegaussianblur: "feGaussianBlur",
+	feimage: "feImage",
+	femerge: "feMerge",
+	femergenode: "feMergeNode",
+	femorphology: "feMorphology",
+	feoffset: "feOffset",
+	fepointlight: "fePointLight",
+	fespecularlighting: "feSpecularLighting",
+	fespotlight: "feSpotLight",
+	fetile: "feTile",
+	feturbulence: "feTurbulence",
+	foreignobject: "foreignObject",
+	glyphref: "glyphRef",
+	lineargradient: "linearGradient",
+	radialgradient: "radialGradient",
+	textpath: "textPath",
+};
 
-	const ct = (contentTypeHeader ?? "").split(";")[0].trim().toLowerCase();
-	if (ct === "image/jpeg" || ct === "image/jpg") return { ext: "jpg", mediaType: "image/jpeg" };
-	if (ct === "image/png") return { ext: "png", mediaType: "image/png" };
-	if (ct === "image/webp") return { ext: "webp", mediaType: "image/webp" };
-	if (ct === "image/gif") return { ext: "gif", mediaType: "image/gif" };
-	return null;
+const SVG_CAMEL_ATTRS: Record<string, string> = {
+	attributename: "attributeName",
+	attributetype: "attributeType",
+	basefrequency: "baseFrequency",
+	calcmode: "calcMode",
+	clippathunits: "clipPathUnits",
+	diffuseconstant: "diffuseConstant",
+	edgemode: "edgeMode",
+	filterunits: "filterUnits",
+	gradienttransform: "gradientTransform",
+	gradientunits: "gradientUnits",
+	kernelmatrix: "kernelMatrix",
+	kernelunitlength: "kernelUnitLength",
+	keypoints: "keyPoints",
+	keysplines: "keySplines",
+	keytimes: "keyTimes",
+	lengthadjust: "lengthAdjust",
+	limitingconeangle: "limitingConeAngle",
+	markerheight: "markerHeight",
+	markerunits: "markerUnits",
+	markerwidth: "markerWidth",
+	maskcontentunits: "maskContentUnits",
+	maskunits: "maskUnits",
+	numoctaves: "numOctaves",
+	pathlength: "pathLength",
+	patterncontentunits: "patternContentUnits",
+	patterntransform: "patternTransform",
+	patternunits: "patternUnits",
+	pointsatx: "pointsAtX",
+	pointsaty: "pointsAtY",
+	pointsatz: "pointsAtZ",
+	preservealpha: "preserveAlpha",
+	preserveaspectratio: "preserveAspectRatio",
+	primitiveunits: "primitiveUnits",
+	refx: "refX",
+	refy: "refY",
+	repeatcount: "repeatCount",
+	repeatdur: "repeatDur",
+	requiredextensions: "requiredExtensions",
+	requiredfeatures: "requiredFeatures",
+	specularconstant: "specularConstant",
+	specularexponent: "specularExponent",
+	spreadmethod: "spreadMethod",
+	startoffset: "startOffset",
+	stddeviation: "stdDeviation",
+	stitchtiles: "stitchTiles",
+	surfacescale: "surfaceScale",
+	systemlanguage: "systemLanguage",
+	tablevalues: "tableValues",
+	targetx: "targetX",
+	targety: "targetY",
+	textlength: "textLength",
+	viewbox: "viewBox",
+	viewtarget: "viewTarget",
+	xchannelselector: "xChannelSelector",
+	ychannelselector: "yChannelSelector",
+	zoomandpan: "zoomAndPan",
+};
+
+function decodeBase64ToBytes(b64: string): Uint8Array | null {
+	try {
+		const binary = atob(b64.replace(/\s+/g, ""));
+		const bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < binary.length; i++) {
+			bytes[i] = binary.charCodeAt(i);
+		}
+		return bytes;
+	} catch {
+		return null;
+	}
 }
 
 function wrapTextLines(text: string, maxCharsPerLine: number, maxLines: number): string[] {
@@ -148,12 +222,16 @@ async function resolveCoverAsset(
 	const coverUrl = item.cover?.trim();
 	if (coverUrl && (coverUrl.startsWith("https://") || coverUrl.startsWith("http://"))) {
 		try {
+			const headers: Record<string, string> = {
+				"User-Agent":
+					"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+				Accept: IMAGE_ACCEPT_HEADER,
+			};
+			if (extracted.sourceUrl.startsWith("https://") || extracted.sourceUrl.startsWith("http://")) {
+				headers.Referer = extracted.sourceUrl;
+			}
 			const res = await fetchImpl(coverUrl, {
-				headers: {
-					"User-Agent":
-						"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-					Accept: "image/jpeg,image/png,image/webp,image/gif,*/*;q=0.5",
-				},
+				headers,
 				redirect: "follow",
 				signal: AbortSignal.timeout(5_000),
 			});
@@ -190,9 +268,15 @@ async function resolveCoverAsset(
 }
 
 /**
- * Converts HTML fragment into well-formed XHTML5 suitable for EPUB content documents.
+ * Converts an HTML fragment into well-formed XHTML5 suitable for EPUB content documents,
+ * preserving case-sensitive SVG tags/attributes and unpacking any remaining base64 image
+ * data URIs into EPUB manifest image assets.
  */
-function htmlFragmentToXhtml(fragmentHtml: string): string {
+function htmlFragmentToXhtml(
+	fragmentHtml: string,
+	extraImages: EmbeddedImageAsset[],
+	startingImageIndex: number,
+): string {
 	const { document } = parseHTML(`<div id="epub-root">${fragmentHtml}</div>`);
 	const root = document.getElementById("epub-root");
 	if (!root) return escapeHtml(fragmentHtml);
@@ -214,10 +298,40 @@ function htmlFragmentToXhtml(fragmentHtml: string): string {
 		"wbr",
 	]);
 
+	const dataUriToFilename = new Map<string, string>();
+	let nextImageIndex = startingImageIndex;
+
+	const promoteDataUriImage = (srcValue: string): string => {
+		const existing = dataUriToFilename.get(srcValue);
+		if (existing) return existing;
+
+		const match = srcValue.match(/^data:(image\/[a-z0-9.+-]+)(?:;[^,]*)?;base64,(.+)$/i);
+		if (!match) return srcValue;
+
+		const bytes = decodeBase64ToBytes(match[2]);
+		if (!bytes || bytes.byteLength === 0) return srcValue;
+
+		const format = detectImageFormat(bytes, match[1]);
+		if (!format) return srcValue;
+
+		nextImageIndex += 1;
+		const id = `img-${nextImageIndex}`;
+		const filename = `images/${id}.${format.ext}`;
+		extraImages.push({
+			id,
+			filename,
+			mediaType: format.mediaType,
+			data: bytes,
+			sourceUrl: "data:",
+		});
+		dataUriToFilename.set(srcValue, filename);
+		return filename;
+	};
+
 	type LinkedomElement = NonNullable<ReturnType<typeof document.getElementById>>;
 	type LinkedomNode = LinkedomElement["childNodes"][number];
 
-	const serializeNode = (node: LinkedomNode): string => {
+	const serializeNode = (node: LinkedomNode, inSvg: boolean): string => {
 		if (node.nodeType === 3) {
 			return escapeXml(node.textContent ?? "");
 		}
@@ -225,29 +339,64 @@ function htmlFragmentToXhtml(fragmentHtml: string): string {
 			return "";
 		}
 		const el = node as LinkedomElement;
-		const tag = el.tagName.toLowerCase();
-		// Skip custom/non-XHTML elements like astro-island or svg-less noise
-		if (tag === "script" || tag === "style" || tag === "noscript" || tag === "iframe") {
+		const lowerTag = el.tagName.toLowerCase();
+		// Skip custom/non-XHTML elements like script/style/noscript/iframe
+		if (
+			lowerTag === "script" ||
+			lowerTag === "style" ||
+			lowerTag === "noscript" ||
+			lowerTag === "iframe"
+		) {
 			return "";
 		}
 
+		const isSvgContext = inSvg || lowerTag === "svg";
+		const tag = isSvgContext ? (SVG_CAMEL_TAGS[lowerTag] ?? lowerTag) : lowerTag;
+
 		let attrs = "";
-		for (const attr of Array.from(el.attributes as unknown as Array<{ name: string; value: string }>)) {
-			const name = attr.name.toLowerCase();
+		const seenAttrs = new Set<string>();
+		let hasXmlns = false;
+
+		for (const attr of Array.from(
+			el.attributes as unknown as Array<{ name: string; value: string }>,
+		)) {
+			const rawName = attr.name;
+			const lowerName = rawName.toLowerCase();
 			// Strip invalid XML attribute names or event handlers
-			if (!/^[a-z_:][a-z0-9_.:-]*$/i.test(name) || name.startsWith("on")) continue;
-			attrs += ` ${name}="${escapeXml(attr.value)}"`;
+			if (!/^[a-z_:][a-z0-9_.:-]*$/i.test(rawName) || lowerName.startsWith("on")) continue;
+
+			const name = isSvgContext ? (SVG_CAMEL_ATTRS[lowerName] ?? rawName) : lowerName;
+			if (seenAttrs.has(name)) continue;
+			seenAttrs.add(name);
+
+			if (name === "xmlns") hasXmlns = true;
+
+			let value = attr.value;
+			if (!isSvgContext && lowerTag === "img" && lowerName === "src" && value.startsWith("data:")) {
+				value = promoteDataUriImage(value);
+			}
+
+			attrs += ` ${name}="${escapeXml(value)}"`;
 		}
 
-		if (voidTags.has(tag)) {
+		if (lowerTag === "svg" && !hasXmlns) {
+			attrs += ' xmlns="http://www.w3.org/2000/svg"';
+		}
+
+		if (!isSvgContext && voidTags.has(tag)) {
 			return `<${tag}${attrs} />`;
 		}
 
-		const children = Array.from(el.childNodes).map(serializeNode).join("");
+		const childInSvg = lowerTag === "foreignobject" ? false : isSvgContext;
+		const children = Array.from(el.childNodes)
+			.map((child) => serializeNode(child, childInSvg))
+			.join("");
 		return `<${tag}${attrs}>${children}</${tag}>`;
 	};
 
-	return Array.from(root.childNodes).map(serializeNode).join("");
+	return Array.from(root.childNodes)
+		.map((child) => serializeNode(child, false))
+		.join("");
 }
 
 export async function buildArticleEpub(
@@ -259,7 +408,9 @@ export async function buildArticleEpub(
 	const bookUuid = `urn:raindrop:item:${item._id}`;
 	const lang = (extracted.lang || "en").split(/[-_]/)[0] || "en";
 	const author = extracted.byline?.trim() || extracted.domain || "Raindrop.io";
-	const dateIso = extracted.savedDate ? extracted.savedDate.slice(0, 10) : new Date().toISOString().slice(0, 10);
+	const dateIso = extracted.savedDate
+		? extracted.savedDate.slice(0, 10)
+		: new Date().toISOString().slice(0, 10);
 
 	const metaPieces: string[] = [];
 	if (extracted.byline?.trim()) metaPieces.push(escapeXml(extracted.byline.trim()));
@@ -271,7 +422,14 @@ export async function buildArticleEpub(
 			? `<p class="article-tags">${extracted.tags.map((t) => `#${escapeXml(t)}`).join(" ")}</p>`
 			: "";
 
-	const xhtmlBody = htmlFragmentToXhtml(extracted.bodyHtml);
+	const existingImages = extracted.images ?? [];
+	const promotedDataUriImages: EmbeddedImageAsset[] = [];
+	const xhtmlBody = htmlFragmentToXhtml(
+		extracted.bodyHtml,
+		promotedDataUriImages,
+		existingImages.length,
+	);
+	const allBodyImages = [...existingImages, ...promotedDataUriImages];
 
 	const containerXml = `<?xml version="1.0" encoding="UTF-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -294,6 +452,13 @@ export async function buildArticleEpub(
 		? `    <dc:description>${escapeXml(description)}</dc:description>\n`
 		: "";
 
+	const imageManifestXml = allBodyImages
+		.map(
+			(img) =>
+				`    <item id="${escapeXml(img.id)}" href="${escapeXml(img.filename)}" media-type="${escapeXml(img.mediaType)}" />`,
+		)
+		.join("\n");
+
 	const contentOpf = `<?xml version="1.0" encoding="UTF-8"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="BookId">
   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
@@ -312,7 +477,7 @@ ${descriptionXml}${subjectsXml}
     <item id="style" href="style.css" media-type="text/css" />
     <item id="cover-image" href="${escapeXml(cover.filename)}" media-type="${escapeXml(cover.mediaType)}" properties="cover-image" />
     <item id="cover" href="cover.xhtml" media-type="application/xhtml+xml" />
-    <item id="article" href="article.xhtml" media-type="application/xhtml+xml" />
+    <item id="article" href="article.xhtml" media-type="application/xhtml+xml" />${imageManifestXml ? `\n${imageManifestXml}` : ""}
   </manifest>
   <spine toc="ncx">
     <itemref idref="cover" />
@@ -398,14 +563,22 @@ ${xhtmlBody}
 </html>
 `;
 
-	return zipSync({
+	const zipEntries: Zippable = {
 		mimetype: [strToU8("application/epub+zip"), { level: 0 }],
 		"META-INF/container.xml": strToU8(containerXml),
 		"OEBPS/content.opf": strToU8(contentOpf),
 		"OEBPS/toc.ncx": strToU8(tocNcx),
 		"OEBPS/style.css": strToU8(styleCss),
 		"OEBPS/cover.xhtml": strToU8(coverXhtml),
-		[`OEBPS/${cover.filename}`]: cover.data,
+		[`OEBPS/${cover.filename}`]:
+			cover.mediaType === "image/svg+xml" ? cover.data : [cover.data, { level: 0 }],
 		"OEBPS/article.xhtml": strToU8(articleXhtml),
-	});
+	};
+
+	for (const img of allBodyImages) {
+		zipEntries[`OEBPS/${img.filename}`] =
+			img.mediaType === "image/svg+xml" ? img.data : [img.data, { level: 0 }];
+	}
+
+	return zipSync(zipEntries);
 }
